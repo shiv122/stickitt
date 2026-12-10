@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-pub type Flags = u16;
+pub type Flags = u32;
 
 pub const BOLD: Flags = 1;
 pub const ITALIC: Flags = 1 << 1;
@@ -24,7 +24,9 @@ pub const PREEDIT: Flags = 1 << 10;
 pub const HIDDEN: Flags = 1 << 14;
 /// Shaped at near-zero width: markdown syntax hidden in live preview.
 pub const COLLAPSED: Flags = 1 << 15;
-const HEADING_SHIFT: u16 = 11;
+/// The title of a `[[note link]]`: drawn as a chip, unlike a web link.
+pub const NOTE_LINK: Flags = 1 << 16;
+const HEADING_SHIFT: u32 = 11;
 const HEADING_MASK: Flags = 0b111 << HEADING_SHIFT;
 
 pub fn heading_level(f: Flags) -> u8 {
@@ -232,21 +234,49 @@ pub fn is_callout(line: &str) -> bool {
 /// The web or mail address of the link at byte `col` of `line`: a `[text](url)` or a bare
 /// `https://…`. Anything else (files, scripts) is not a link to open.
 pub fn link_at(line: &str, col: usize) -> Option<&str> {
+    link_span(line, col).map(|(_, url)| url)
+}
+
+/// `link_at`, with the bytes of `line` the link covers.
+pub fn link_span(line: &str, col: usize) -> Option<(Range<usize>, &str)> {
     let safe = |u: &str| ["https://", "http://", "mailto:"].iter().any(|p| u.starts_with(p));
+    // Each `](` belongs to the nearest `[` before it (so `[[note]] [text](url)` is two links).
     let mut i = 0;
-    while let Some(open) = line[i..].find('[').map(|k| i + k) {
-        let Some(close) = line[open..].find("](").map(|k| open + k) else { break };
+    while let Some(close) = line[i..].find("](").map(|k| i + k) {
+        let Some(open) = line[i..close].rfind('[').map(|k| i + k) else {
+            i = close + 2;
+            continue;
+        };
         let Some(end) = line[close..].find(')').map(|k| close + k) else { break };
         if (open..=end).contains(&col) {
             let url = line[close + 2..end].trim();
-            return safe(url).then_some(url);
+            return safe(url).then_some((open..end + 1, url));
         }
         i = end + 1;
     }
     let start = line[..col.min(line.len())].rfind(char::is_whitespace).map_or(0, |k| k + 1);
     let end = line[start..].find(char::is_whitespace).map_or(line.len(), |k| start + k);
     let word = line[start..end].trim_end_matches(['.', ',', ')', ';']);
-    safe(word).then_some(word)
+    safe(word).then_some((start..start + word.len(), word))
+}
+
+/// The note title of the `[[note link]]` at byte `col` of `line`.
+pub fn note_link_at(line: &str, col: usize) -> Option<&str> {
+    note_link_span(line, col).map(|(_, title)| title)
+}
+
+/// `note_link_at`, with the bytes of `line` the link covers (its brackets included).
+pub fn note_link_span(line: &str, col: usize) -> Option<(Range<usize>, &str)> {
+    let mut i = 0;
+    while let Some(open) = line[i..].find("[[").map(|k| i + k) {
+        let Some(close) = line[open + 2..].find("]]").map(|k| open + 2 + k) else { break };
+        if (open..close + 2).contains(&col) {
+            let title = line[open + 2..close].trim();
+            return (!title.is_empty()).then_some((open..close + 2, title));
+        }
+        i = close + 2;
+    }
+    None
 }
 
 /// `line` without badge and text colour syntax: `==green:Won==` reads `Won` (for summaries).
@@ -388,6 +418,18 @@ fn inline(text: &str, s: usize, e: usize, st: &mut [Flags]) {
                 continue;
             }
             b'[' => {
+                // A [[note link]]: the title is the link, its brackets are syntax.
+                if i + 1 < e && b[i + 1] == b'[' {
+                    if let Some(close) = text[i + 2..e].find("]]").map(|k| i + 2 + k) {
+                        if close > i + 2 && !text[i + 2..close].contains('[') {
+                            mark(st, i + 2..close, NOTE_LINK);
+                            mark(st, i..i + 2, MARKER);
+                            mark(st, close..close + 2, MARKER);
+                            i = close + 2;
+                            continue;
+                        }
+                    }
+                }
                 if let Some(close) = find_byte(b, i + 1, e, b']') {
                     if close + 1 < e && b[close + 1] == b'(' {
                         if let Some(paren) = find_byte(b, close + 2, e, b')') {
@@ -434,6 +476,28 @@ fn find_closer(b: &[u8], from: usize, to: usize, c: u8, dl: usize) -> Option<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_links() {
+        let t = "see [[Release v2.4]] and [docs](https://x.dev)";
+        let st = style(t);
+        let title = t.find("Release").unwrap();
+        assert!(st[title] & NOTE_LINK != 0, "the title reads as a note link");
+        assert_eq!(st[title] & LINK, 0, "not as a web link");
+        assert!(st[t.find("docs").unwrap()] & LINK != 0 && st[t.find("docs").unwrap()] & NOTE_LINK == 0);
+        assert!(st[t.find("[[").unwrap()] & MARKER != 0, "the brackets are syntax");
+        assert_eq!(note_link_at(t, title + 3), Some("Release v2.4"));
+        assert_eq!(note_link_at(t, t.find("[[").unwrap()), Some("Release v2.4"));
+        assert_eq!(note_link_at(t, 1), None);
+        assert_eq!(link_at(t, t.find("docs").unwrap()), Some("https://x.dev"), "web links still work beside them");
+        assert_eq!(note_link_at("[[]] [[ ]]", 1), None, "an empty link goes nowhere");
+        assert_eq!(note_link_at("[[open", 2), None);
+        assert_eq!(note_link_span(t, title).map(|(r, _)| &t[r]), Some("[[Release v2.4]]"));
+        assert_eq!(link_span(t, t.find("docs").unwrap()).map(|(r, _)| &t[r]), Some("[docs](https://x.dev)"));
+        let bare = "see https://x.dev/a. ok";
+        assert_eq!(link_span(bare, 6).map(|(r, _)| &bare[r]), Some("https://x.dev/a"));
+        assert_eq!(style("[[open")[2] & (LINK | NOTE_LINK), 0, "an unclosed link is plain text");
+    }
 
     #[test]
     fn text_colours_callouts_links() {

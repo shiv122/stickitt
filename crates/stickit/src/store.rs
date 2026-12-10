@@ -47,7 +47,26 @@ pub struct Store {
     conn: Connection,
 }
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 7;
+/// A note's earlier text is kept at most this often (seconds), so a burst of typing is one version.
+const HISTORY_EVERY: i64 = 300;
+
+/// An edit queued by `stickit mcp`.
+pub struct AgentEdit {
+    pub id: i64,
+    pub note: i64,
+    pub op: String,
+    pub a: String,
+    pub b: String,
+}
+
+/// An earlier text of a note.
+pub struct Version {
+    pub id: i64,
+    /// When this text was replaced (Unix seconds).
+    pub saved_at: i64,
+    pub body: String,
+}
 /// The list every note falls back to; it can be renamed but not deleted.
 pub const DEFAULT_LIST: i64 = 1;
 /// The profile showing every list; created on first run.
@@ -67,6 +86,8 @@ impl Store {
 
     fn init(conn: Connection) -> rusqlite::Result<Self> {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
+        // `stickit mcp` shares the file with the app: wait out the other's write instead of failing.
+        conn.busy_timeout(std::time::Duration::from_secs(3))?;
         let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < 1 {
             conn.execute_batch(
@@ -112,6 +133,31 @@ impl Store {
         }
         if version < 5 {
             conn.execute_batch("ALTER TABLE notes ADD COLUMN view INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        if version < 6 {
+            conn.execute_batch(
+                "CREATE TABLE note_history (
+                    id INTEGER PRIMARY KEY,
+                    note_id INTEGER NOT NULL,
+                    body TEXT NOT NULL,
+                    saved_at INTEGER NOT NULL DEFAULT (unixepoch())
+                 );
+                 CREATE INDEX note_history_note ON note_history (note_id, id);",
+            )?;
+        }
+        if version < 7 {
+            conn.execute_batch(
+                "CREATE TABLE agent_edits (
+                    id INTEGER PRIMARY KEY,
+                    note_id INTEGER NOT NULL DEFAULT 0,
+                    op TEXT NOT NULL,
+                    a TEXT NOT NULL DEFAULT '',
+                    b TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL DEFAULT 'pending',
+                    result TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+                 );",
+            )?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self { conn })
@@ -172,9 +218,25 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
-    pub fn save_all<'a>(&mut self, recs: impl IntoIterator<Item = &'a NoteRecord>) -> rusqlite::Result<()> {
+    /// Saves the notes. A note whose text changed first keeps its earlier text as a version (at
+    /// most one per `HISTORY_EVERY`, the newest `history` of them; 0 keeps none).
+    pub fn save_all<'a>(
+        &mut self,
+        recs: impl IntoIterator<Item = &'a NoteRecord>,
+        history: usize,
+    ) -> rusqlite::Result<()> {
         let tx = self.conn.transaction()?;
         {
+            let mut keep = tx.prepare_cached(
+                "INSERT INTO note_history (note_id, body)
+                 SELECT id, body FROM notes WHERE id = ?1 AND body != ?2 AND trim(body) != ''
+                    AND NOT EXISTS
+                    (SELECT 1 FROM note_history WHERE note_id = ?1 AND saved_at > unixepoch() - ?3)",
+            )?;
+            let mut prune = tx.prepare_cached(
+                "DELETE FROM note_history WHERE note_id = ?1 AND id NOT IN
+                    (SELECT id FROM note_history WHERE note_id = ?1 ORDER BY id DESC LIMIT ?2)",
+            )?;
             let mut stmt = tx.prepare_cached(
                 "UPDATE notes SET body=?2, x=?3, y=?4, w=?5, h=?6, color=?7, mode=?8, zoom=?9,
                     reminder_due=?10, reminder_anchor=?11, reminder_repeat=?12, icon=?13, list_id=?14,
@@ -182,6 +244,9 @@ impl Store {
                  WHERE id=?1",
             )?;
             for r in recs {
+                if history > 0 && keep.execute(params![r.id, r.body, HISTORY_EVERY])? > 0 {
+                    prune.execute(params![r.id, history as i64])?;
+                }
                 let rem = r.reminder.as_ref();
                 stmt.execute(params![
                     r.id,
@@ -219,20 +284,131 @@ impl Store {
         Ok(self.notes_where("id=?1", [id])?.pop())
     }
 
-    /// Deletes one trashed note for good.
+    /// Deletes one trashed note for good, with its earlier versions.
     pub fn purge(&self, id: i64) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM notes WHERE id=?1 AND deleted_at IS NOT NULL", [id])?;
-        Ok(())
+        self.forget_history()
     }
 
     /// Deletes trashed notes for good: all of them, or those trashed more than `age` seconds ago.
     pub fn empty_trash(&self, age: Option<i64>) -> rusqlite::Result<usize> {
-        match age {
+        let gone = match age {
             None => self.conn.execute("DELETE FROM notes WHERE deleted_at IS NOT NULL", []),
             Some(age) => self
                 .conn
                 .execute("DELETE FROM notes WHERE deleted_at IS NOT NULL AND deleted_at < unixepoch() - ?1", [age]),
+        }?;
+        if gone > 0 {
+            self.forget_history()?;
         }
+        Ok(gone)
+    }
+
+    /// A note that is not in the trash.
+    pub fn note(&self, id: i64) -> rusqlite::Result<Option<NoteRecord>> {
+        Ok(self.notes_where("id=?1 AND deleted_at IS NULL", [id])?.pop())
+    }
+
+    /// Sets a note's text (for `stickit mcp` while the app isn't running).
+    pub fn set_body(&self, id: i64, body: &str) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE notes SET body=?2, updated_at=unixepoch() WHERE id=?1", params![id, body])?;
+        Ok(())
+    }
+
+    // ---- agent edits ------------------------------------------------------------------------
+
+    /// Queues an edit from `stickit mcp` for the running app; returns its id.
+    pub fn queue_edit(&self, note: i64, op: &str, a: &str, b: &str) -> rusqlite::Result<i64> {
+        self.conn
+            .execute("DELETE FROM agent_edits WHERE state != 'pending' AND created_at < unixepoch() - 86400", [])?;
+        self.conn
+            .execute("INSERT INTO agent_edits (note_id, op, a, b) VALUES (?1, ?2, ?3, ?4)", params![note, op, a, b])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Recent edits nobody has taken yet (older ones are left to `stickit mcp`, which waits).
+    pub fn pending_edits(&self) -> rusqlite::Result<Vec<AgentEdit>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, note_id, op, a, b FROM agent_edits
+             WHERE state = 'pending' AND created_at >= unixepoch() - 60 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AgentEdit { id: r.get(0)?, note: r.get(1)?, op: r.get(2)?, a: r.get(3)?, b: r.get(4)? })
+        })?;
+        rows.collect()
+    }
+
+    /// Takes an edit for `by` ("app" or "mcp"); false when the other side has it.
+    pub fn claim_edit(&self, id: i64, by: &str) -> rusqlite::Result<bool> {
+        let n =
+            self.conn.execute("UPDATE agent_edits SET state=?2 WHERE id=?1 AND state='pending'", params![id, by])?;
+        Ok(n == 1)
+    }
+
+    pub fn finish_edit(&self, id: i64, ok: bool, result: &str) -> rusqlite::Result<()> {
+        let state = if ok { "done" } else { "failed" };
+        self.conn.execute("UPDATE agent_edits SET state=?2, result=?3 WHERE id=?1", params![id, state, result])?;
+        Ok(())
+    }
+
+    /// An edit's state ("pending", "app", "mcp", "done", "failed") and result.
+    pub fn edit_outcome(&self, id: i64) -> rusqlite::Result<Option<(String, String)>> {
+        self.conn
+            .query_row("SELECT state, result FROM agent_edits WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+    }
+
+    // ---- history ----------------------------------------------------------------------------
+
+    /// A note's earlier texts, newest first.
+    pub fn history(&self, note: i64) -> rusqlite::Result<Vec<Version>> {
+        let mut stmt =
+            self.conn.prepare("SELECT id, saved_at, body FROM note_history WHERE note_id = ?1 ORDER BY id DESC")?;
+        let rows = stmt.query_map([note], |r| Ok(Version { id: r.get(0)?, saved_at: r.get(1)?, body: r.get(2)? }))?;
+        rows.collect()
+    }
+
+    /// Deletes one kept version.
+    pub fn delete_version(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM note_history WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Keeps only each note's newest `history` versions (after the setting is lowered).
+    pub fn prune_history(&self, history: usize) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM note_history WHERE id IN
+                (SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY note_id ORDER BY id DESC) AS n
+                                 FROM note_history) WHERE n > ?1)",
+            [history as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Keeps the note's stored text as a version now, whatever was kept recently (before going
+    /// back to an older one, so that is undoable too). Text already kept last is not repeated.
+    pub fn keep_version(&self, note: i64, history: usize) -> rusqlite::Result<()> {
+        if history == 0 {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO note_history (note_id, body)
+             SELECT id, body FROM notes n WHERE id = ?1 AND trim(body) != ''
+                AND body IS NOT (SELECT body FROM note_history WHERE note_id = n.id ORDER BY id DESC LIMIT 1)",
+            [note],
+        )?;
+        self.conn.execute(
+            "DELETE FROM note_history WHERE note_id = ?1 AND id NOT IN
+                (SELECT id FROM note_history WHERE note_id = ?1 ORDER BY id DESC LIMIT ?2)",
+            params![note, history as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Drops the versions of notes that no longer exist.
+    fn forget_history(&self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM note_history WHERE note_id NOT IN (SELECT id FROM notes)", [])?;
+        Ok(())
     }
 
     // ---- lists & profiles -------------------------------------------------------------------
@@ -403,6 +579,57 @@ mod tests {
     }
 
     #[test]
+    fn history_keeps_earlier_text() {
+        let mut store = Store::in_memory().unwrap();
+        let mut rec = note();
+        rec.id = store.insert(&rec).unwrap();
+        // Moving or recolouring a note is not a new version; changing its text is.
+        rec.color = 5;
+        store.save_all([&rec], 20).unwrap();
+        assert!(store.history(rec.id).unwrap().is_empty());
+        rec.body = "first draft".into();
+        store.save_all([&rec], 20).unwrap();
+        let kept = store.history(rec.id).unwrap();
+        assert_eq!(kept.iter().map(|v| v.body.as_str()).collect::<Vec<_>>(), ["hi"]);
+        // More typing within a few minutes belongs to the same version.
+        rec.body = "first draft, continued".into();
+        store.save_all([&rec], 20).unwrap();
+        assert_eq!(store.history(rec.id).unwrap().len(), 1);
+        // Going back keeps what is being replaced, once.
+        store.keep_version(rec.id, 20).unwrap();
+        store.keep_version(rec.id, 20).unwrap();
+        let kept = store.history(rec.id).unwrap();
+        assert_eq!(kept.iter().map(|v| v.body.as_str()).collect::<Vec<_>>(), ["first draft, continued", "hi"]);
+        assert!(store.history(rec.id + 1).unwrap().is_empty(), "versions belong to their note");
+        // Only the newest are kept; none at all when history is off.
+        store.keep_version(rec.id, 1).unwrap();
+        assert_eq!(store.history(rec.id).unwrap().len(), 1);
+        let mut other = note();
+        other.id = store.insert(&other).unwrap();
+        other.body = "changed".into();
+        store.save_all([&other], 0).unwrap();
+        assert!(store.history(other.id).unwrap().is_empty());
+        // A version can be deleted, and lowering the setting drops the oldest of the rest.
+        for body in ["one", "two", "three"] {
+            rec.body = body.into();
+            store.save_all([&rec], 20).unwrap();
+            store.keep_version(rec.id, 20).unwrap();
+        }
+        let kept = store.history(rec.id).unwrap();
+        assert_eq!(kept.len(), 4);
+        store.delete_version(kept[1].id).unwrap();
+        let left: Vec<String> = store.history(rec.id).unwrap().into_iter().map(|v| v.body).collect();
+        assert_eq!(left, ["three", "one", "first draft, continued"]);
+        store.prune_history(2).unwrap();
+        let left: Vec<String> = store.history(rec.id).unwrap().into_iter().map(|v| v.body).collect();
+        assert_eq!(left, ["three", "one"]);
+        // A note deleted for good takes its versions with it.
+        store.trash(rec.id).unwrap();
+        store.purge(rec.id).unwrap();
+        assert!(store.history(rec.id).unwrap().is_empty());
+    }
+
+    #[test]
     fn roundtrip() {
         let mut store = Store::in_memory().unwrap();
         let mut rec = note();
@@ -412,10 +639,10 @@ mod tests {
         rec.desktop = Some("{A}".into());
         rec.hidden = true;
         rec.view = 1;
-        store.save_all([&rec]).unwrap();
+        store.save_all([&rec], 20).unwrap();
         // A save without a known desktop keeps the stored one.
         rec.desktop = None;
-        store.save_all([&rec]).unwrap();
+        store.save_all([&rec], 20).unwrap();
         let loaded = store.load().unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].pos, Some((10, -20)));
@@ -440,7 +667,7 @@ mod tests {
         let mut rec = note();
         rec.list = work;
         rec.id = store.insert(&rec).unwrap();
-        store.save_all([&rec]).unwrap();
+        store.save_all([&rec], 20).unwrap();
         store.delete_list(work, false).unwrap();
         assert_eq!(store.load().unwrap()[0].list, DEFAULT_LIST);
         // The profile that showed the list now shows where its notes went.

@@ -5,7 +5,7 @@
 <h1 align="center">Stick-itt</h1>
 
 <p align="center">
-  <b>Tiny, intuitive sticky notes for Windows and macOS.</b><br>
+  <b>Tiny, intuitive sticky notes for Linux, Windows and macOS.</b><br>
   Native, fast, and local only: no account, no cloud.
 </p>
 
@@ -25,8 +25,8 @@
 
 https://github.com/user-attachments/assets/bf5d8cbe-f5dd-40eb-b00d-9b7fa28c3267
 
-Every note is a native window drawn in Rust, with no browser engine inside. It starts
-instantly, idles at 0% CPU and uses a few megabytes of memory.
+Every note is a native window drawn in Rust, with no browser engine inside. The event loop
+sleeps when idle.
 
 - **Write in Markdown** that formats as you type, with to-dos, tables, colours and callouts.
 - **Keep it in view**: always on top, pinned to the desktop, or folded to one line.
@@ -42,6 +42,42 @@ instantly, idles at 0% CPU and uses a few megabytes of memory.
 |---|---|
 | **Windows** 10 or 11 | [Installer](https://github.com/shiv122/stickitt/releases/latest) (`-windows-setup.exe`, no admin needed) or the portable `.exe` |
 | **macOS** 11 or later | `brew install --cask shiv122/tap/stick-itt`, or the [`.dmg`](https://github.com/shiv122/stickitt/releases/latest) |
+
+### Linux
+
+**Linux** (X11, or a Wayland desktop with XWayland): build and package locally using the
+instructions below. Extract `Stick-itt-<version>-linux-<arch>.tar.gz`, then run
+`python3 install.py` inside it. This installs into `~/.local` and adds a desktop-menu entry;
+`./stickit` also runs directly from the extracted folder. Installation does not enable autostart.
+
+The note windows use X11/XWayland because the current window model needs absolute placement,
+hiding and stacking. **This is not a pure Wayland client.** On Wayland, global shortcuts go
+through the desktop's GlobalShortcuts portal, which may ask you to approve them. The desktop's
+choice takes precedence over suggested INI bindings. If the portal is missing, X11 shortcuts
+are attempted with an explicit warning; a desktop can limit their reach outside X11 apps.
+The clipboard prefers native Wayland data-control when supported, otherwise X11/XWayland.
+Screen-share exclusion is currently available only on Windows and macOS.
+Per-desktop notes, moving notes between desktops and the dock on every desktop use EWMH.
+On KDE/Wayland a temporary KWin script supplies the real workspace IDs (current KWin no
+longer exposes them through XWayland). It handles only windows with this application's PID
+and class, uses change signals rather than polling, and unloads when Stick-itt quits.
+The notification area needs an AppIndicator/StatusNotifier host; the dock remains available
+on desktops without one. Linux reminder sounds use the desktop theme through
+`canberra-gtk-play`, with a bundled chime as fallback through `pw-play`, `paplay` or `aplay`.
+
+For development on **Arch/CachyOS**:
+
+```sh
+sudo pacman -S --needed base-devel pkgconf gtk3 libayatana-appindicator libxkbcommon libx11 xorg-xwayland libcanberra
+# On KDE/Wayland, also use xdg-desktop-portal and xdg-desktop-portal-kde.
+cargo run --release
+```
+
+On **Debian/Ubuntu**, the build dependencies are `build-essential pkg-config libgtk-3-dev
+libayatana-appindicator3-dev libx11-dev libxkbcommon-dev`; use `xwayland`, your desktop's portal
+backend and `libcanberra-gtk3-module`/`libcanberra-gtk3-0` for desktop integration. A local
+binary requires compatible glibc/system libraries: build on the oldest distribution you intend
+to support. A package built on a rolling distribution is not a universal Linux binary.
 
 <details>
 <summary>The first launch asks for confirmation</summary>
@@ -155,7 +191,7 @@ Right-click it for **profiles** (sets of lists, such as Work and Home), **lists*
 
 ### Virtual desktops
 
-Each note stays on the virtual desktop (Windows) or Space (macOS) it was made on, and the dock
+Each note stays on the virtual desktop (Linux/Windows) or Space (macOS) it was made on, and the dock
 is on every desktop. Pick a note from another desktop in the dock to bring it here, or send a
 note elsewhere with ⋯ → **Move to desktop**.
 
@@ -215,7 +251,8 @@ out of screen shares and screenshots, `[notes.fade]` fades notes you aren't usin
 
 Stick-itt makes no network connections and has no account. Your notes are one SQLite file,
 `stickit.db`, next to the settings: in `%APPDATA%\Stick-itt` on Windows and
-`~/Library/Application Support/Stick-itt` on macOS. Copy that folder to back them up.
+`~/Library/Application Support/Stick-itt` on macOS. On Linux, use `$XDG_DATA_HOME/Stick-itt`
+(default `~/.local/share/Stick-itt`). Copy that folder to back them up.
 
 ## Development
 

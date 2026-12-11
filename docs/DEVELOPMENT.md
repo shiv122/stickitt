@@ -21,11 +21,29 @@ As the release workflow builds them:
 ```sh
 bash scripts/package-macos.sh       # dist/Stick-itt-<version>-macos.dmg and .zip (universal)
 pwsh scripts/package-windows.ps1    # dist/Stick-itt-<version>-windows-setup.exe and -portable.exe
+bash scripts/package-linux.sh       # dist/Stick-itt-<version>-linux-<arch>.tar.gz and checksum
 ```
 
 The Windows installer needs [Inno Setup 6](https://jrsoftware.org/isinfo.php). To test packaging
 without publishing, run the **Release** workflow by hand from the Actions tab; it keeps the files
 as workflow artifacts.
+
+## Linux desktop checks
+
+`python3 scripts/test-linux.py` starts a disposable nested KWin/XWayland desktop and a private
+D-Bus session. It exercises editing, persistence/relaunch, actual exported GTK tray menus,
+window modes, transparent input regions, clipboard, workspaces, themes and reminder sound
+fallback. It also checks that headless MCP edits reach the running GUI through the instance
+socket, including when the database is addressed by a symlink. The permission portal is
+simulated; its real permission dialog still belongs to your desktop. Dependencies:
+`kwin_wayland`, `dbus-run-session`, `xdotool`, `wl-copy`, `wl-paste` and Python
+GObject/Xlib (Pillow additionally saves a picture of the test note). Logs, a test database and
+the verification result are kept in the printed temporary directory. It never edits your own
+notes or workspaces and never plays audio on your speakers.
+
+`python3 scripts/test-linux-package.py` checks installation, reinstalling and launching the
+desktop entry from a temporary prefix containing spaces and special characters. It needs
+Python GObject and `desktop-file-validate`. Neither test installs into your normal user prefix.
 
 ## Pictures and icons
 

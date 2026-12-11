@@ -238,6 +238,27 @@ def inside(binary, directory):
         assert len(notes(app.pid)) == 1
         checks.append('editing, SQLite persistence and single-instance relaunch')
 
+        alias = directory / 'database-alias.db'
+        alias.symlink_to(directory / 'notes.db')
+        mcp_env = env.copy()
+        for variable in ('DISPLAY', 'WAYLAND_DISPLAY', 'WAYLAND_SOCKET'):
+            mcp_env.pop(variable, None)
+        for text in ('MCP merge regression', 'Linux integration note'):
+            request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                       'params': {'name': 'update_note', 'arguments': {'id': 1, 'text': text}}}
+            response = subprocess.run([str(binary), 'mcp', '--db', str(alias), '--config', str(directory / 'stickit.ini')],
+                                      input=json.dumps(request) + '\n', env=mcp_env,
+                                      capture_output=True, text=True, timeout=8, check=True)
+            reply = json.loads(response.stdout)
+            assert not reply.get('error') and not reply['result']['isError'], reply
+            wait_for(lambda: records()[0][0] == text, 'headless MCP edit reaches running GUI through aliased database path')
+            focus(first)
+            key(first, 'a', X.ControlMask)
+            key(first, 'c', X.ControlMask)
+            wait_for(lambda: subprocess.run(['wl-paste', '--no-newline'], capture_output=True, text=True, timeout=5).stdout == text,
+                     'MCP updates the live GUI rather than falling back to direct database writes')
+        checks.append('headless MCP wakes the running Linux GUI through the canonical instance socket')
+
         portal('new_note')
         wait_for(lambda: len(notes(app.pid)) == 2, 'portal activation forwarded into winit')
         item = wait_for(lambda: json.loads((directory / 'portal.json').read_text())['items'], 'StatusNotifier registration')[0]
@@ -360,7 +381,7 @@ def inside(binary, directory):
 
 
 def nested(binary, directory):
-    for program in ('dbus-run-session', 'kwin_wayland', 'xdotool', 'wl-copy'):
+    for program in ('dbus-run-session', 'kwin_wayland', 'xdotool', 'wl-copy', 'wl-paste'):
         assert shutil.which(program), f'Install test dependency: {program}'
     for module in ('gi', 'Xlib'):
         assert importlib.util.find_spec(module), f'Install Python test dependency: {module}'
